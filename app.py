@@ -5,6 +5,7 @@ APTI Analytics Chatbot - Streamlit Interface
 import streamlit as st
 import requests
 import json
+import pandas as pd
 
 # API Configuration
 API_URL = "https://9ajogyrex2.execute-api.ap-south-1.amazonaws.com/Prod/chat/query"
@@ -67,9 +68,161 @@ with st.sidebar:
         "What's my daily performance?",
     ]
     for example in examples:
-        if st.button(example, key=f"ex_{example}", use_container_width=True):
+        if st.button(example, key=f"ex_{example}", width='stretch'):
             st.session_state.pending_message = example
             st.rerun()
+
+# ---------------------------------------------------------------------------
+# Intent-aware data renderers
+# ---------------------------------------------------------------------------
+
+def render_campaign_diagnostic(data):
+    """Metric cards + funnel table for a single-campaign deep dive."""
+    campaign = data.get("campaign", {})
+    if not campaign:
+        return
+
+    st.subheader(f"📋 {campaign.get('name', 'Campaign')} — Summary")
+
+    # Row 1: engagement metrics
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("Views", f"{campaign.get('total_views', 0):,}")
+    c2.metric("Clicks", f"{campaign.get('total_clicks', 0):,}")
+    c3.metric("CTR", f"{campaign.get('ctr_percentage', 0):.2f}%")
+    c4.metric("Conversion Rate", f"{campaign.get('conversion_rate', 0):.2f}%")
+
+    # Row 2: budget metrics
+    b1, b2, b3 = st.columns(3)
+    b1.metric("Budget Allocated", f"{campaign.get('budget_allocated', 0):,.2f}")
+    b2.metric("Budget Spent", f"{campaign.get('budget_spent', 0):,.2f}")
+    b3.metric("Cost per CTA", f"{campaign.get('cost_per_cta', 0):,.2f}")
+
+    # Funnel table
+    funnel_rows = [
+        ("Visitors", campaign.get("visitors", 0)),
+        ("Form Started", campaign.get("form_started", 0)),
+        ("Leads", campaign.get("leads", 0)),
+        ("Qualified Leads", campaign.get("qualified_leads", 0)),
+    ]
+    df = pd.DataFrame(funnel_rows, columns=["Funnel Stage", "Count"])
+    st.dataframe(df, hide_index=True, width='stretch')
+
+
+def render_funnel_cards(data, intent):
+    """Metric cards for each funnel stage; warning on biggest drop-off."""
+    STAGE_ORDER = [
+        ("visitors", "Visitors"),
+        ("form_started", "Form Started"),
+        ("form_submitted", "Form Submitted"),
+        ("leads", "Leads"),
+        ("qualified_leads", "Qualified Leads"),
+        ("activated_users", "Activated"),
+    ]
+
+    if intent == "funnel_dropoff_explanation" and data.get("steps"):
+        steps = [(s["step"], s["count"]) for s in data["steps"]]
+        biggest_drop = data.get("biggest_drop")
+    else:
+        stages = data.get("funnel_stages", {})
+        steps = [(label, stages.get(key, 0)) for key, label in STAGE_ORDER if key in stages]
+        biggest_drop = None
+
+    if not steps:
+        return
+
+    cols = st.columns(min(len(steps), 3))
+    for i, (label, count) in enumerate(steps):
+        cols[i % len(cols)].metric(label=label, value=f"{count:,}")
+
+    if biggest_drop:
+        st.warning(
+            f"Biggest drop-off: **{biggest_drop.get('step', '?')}** — "
+            f"only {biggest_drop.get('conversion_from_previous', 0)}% converted from the previous step."
+        )
+
+
+def render_top_performers_table(data):
+    """Ranked table of top-performing campaigns."""
+    campaigns = data.get("campaigns", [])
+    if not campaigns:
+        return
+
+    df = pd.DataFrame(campaigns)
+    if "name" in df.columns:
+        df.rename(columns={"name": "Campaign"}, inplace=True)
+    df.insert(0, "Rank", range(1, len(df) + 1))
+    st.dataframe(df, hide_index=True, width='stretch')
+
+
+def render_list_campaigns_table(data):
+    """Clean table for listing all user campaigns."""
+    campaigns = data.get("campaigns", [])
+    if not campaigns:
+        return
+
+    df = pd.DataFrame(campaigns)
+
+    # Drop internal ID column if present
+    if "id" in df.columns:
+        df.drop(columns=["id"], inplace=True)
+
+    # Rename columns for display
+    rename_map = {
+        "campaign_name": "Campaign",
+        "name": "Campaign",
+        "status": "Status",
+        "views_count": "Views",
+        "leads_count": "Leads",
+        "created_at": "Created",
+    }
+    df.rename(columns={k: v for k, v in rename_map.items() if k in df.columns}, inplace=True)
+
+    st.dataframe(df, hide_index=True, width='stretch')
+
+
+def render_generic_table(data):
+    """Fallback: find the first list-of-dicts in data and render as a table."""
+    priority_keys = ["campaigns", "channels", "devices", "influencers", "ctas", "periods", "results", "steps", "stages"]
+
+    for key in priority_keys:
+        value = data.get(key)
+        if isinstance(value, list) and value and isinstance(value[0], dict):
+            df = pd.DataFrame(value)
+            # Clean column names: underscores → spaces, title case
+            df.columns = [col.replace("_", " ").title() for col in df.columns]
+            st.dataframe(df, hide_index=True, width='stretch')
+            return
+
+    # True fallback: raw JSON
+    with st.expander("View Data"):
+        st.json(data)
+
+
+def render_data(data, intent):
+    """Router: picks the right renderer based on intent and data shape."""
+    if not data:
+        return
+
+    if intent == "campaign_diagnostic" and data.get("campaign"):
+        render_campaign_diagnostic(data)
+        return
+
+    if intent in ("funnel_analysis", "funnel_dropoff_explanation"):
+        if data.get("funnel_stages") or data.get("steps"):
+            render_funnel_cards(data, intent)
+            return
+
+    if intent == "top_performers" and data.get("campaigns"):
+        render_top_performers_table(data)
+        return
+
+    if intent == "list_campaigns" and data.get("campaigns"):
+        render_list_campaigns_table(data)
+        return
+
+    # Anything else with tabular data
+    render_generic_table(data)
+
 
 # Main content
 st.title("📊 APTI Analytics Chatbot")
@@ -86,8 +239,7 @@ for message in st.session_state.messages:
 
         # Show data if available (for assistant messages)
         if message["role"] == "assistant" and "data" in message and message["data"]:
-            with st.expander("View Data"):
-                st.json(message["data"])
+            render_data(message["data"], message.get("intent", ""))
 
 # Handle pending message from example buttons
 if "pending_message" in st.session_state:
@@ -154,8 +306,7 @@ if prompt:
 
                     # Show data if available
                     if data:
-                        with st.expander("View Data"):
-                            st.json(data)
+                        render_data(data, intent)
 
                     # Add to message history
                     st.session_state.messages.append({
